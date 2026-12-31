@@ -13,7 +13,7 @@ A modern React and TypeScript frontend for an introductory data engineering ETL 
 - Stage multiple Excel and CSV files via file picker or drag-and-drop
 - Save staged files in `src/assets/staged/` on the machine running the Vite server
 - Browse all staged files, preview them, and unstage (delete) individual files
-- Batch upload every staged file to Amazon S3
+- Upload one staged file at a time by dragging it to the S3 bucket root or a folder
 - Show S3 bucket contents grouped under `customer/`, `marketing/`, and `products/`
 - Remove a file from local staging only after its S3 upload succeeds
 - Delete uploaded objects permanently from the S3 bucket using an individual trash control
@@ -61,7 +61,7 @@ VITE_COGNITO_IDENTITY_POOL_ID=us-east-1:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 
 Create an Amazon Cognito User Pool and Hosted UI app client with Authorization Code + PKCE. Create a Cognito Identity Pool and configure the User Pool as its authentication provider. Use an enhanced-auth identity-pool role or role mappings that return an IAM role limited to the required S3 prefix actions. The browser exchanges the Cognito ID token for temporary STS credentials through `fromCognitoIdentityPool`; no AWS access keys or server-side S3 credentials are required.
 
-The S3 **Upload** and **Refresh** actions run directly in the browser. The app obtains a temporary credential, lists objects with `ListObjectsV2`, uploads each staged file with `PutObject`, and removes the local staged copy only after S3 confirms success.
+S3 listing, per-file drag-and-drop uploads, and object deletion run directly in the browser. Drag a staged file onto **Bucket root** to store it as `<filename>`, or onto a folder card to store it as `<folder>/<filename>`. The app obtains temporary credentials from Cognito, uploads only the dropped file with `PutObject`, and removes its local staged copy only after S3 confirms success. If AWS sign-in is required, the selected file and destination are resumed after sign-in. Failed uploads remain staged.
 
 Configure the bucket CORS policy from AWS CLI CloudShell. This command creates a temporary configuration in CloudShell, applies it to S3, and does not require a local project file:
 
@@ -71,7 +71,7 @@ cat <<'EOF' > /tmp/cors.json
   "CORSRules": [
     {
       "AllowedHeaders": ["*"],
-      "AllowedMethods": ["GET", "PUT", "POST", "HEAD"],
+      "AllowedMethods": ["GET", "PUT", "POST", "DELETE", "HEAD"],
       "AllowedOrigins": ["http://localhost:5173"],
       "ExposeHeaders": ["ETag"],
       "MaxAgeSeconds": 3600
@@ -90,7 +90,7 @@ aws s3api get-bucket-cors \
   --region us-east-1
 ```
 
-For production, replace `http://localhost:5173` with the deployed HTTPS origin and restrict IAM permissions to `customer/*`, `marketing/*`, and `products/*` where possible.
+For production, replace `http://localhost:5173` with the deployed HTTPS origin and scope IAM permissions to the intended S3 keys. Include the bucket-root keys if users should be able to drop files at the root, along with any folder prefixes they may target.
 
 ## Run Locally
 

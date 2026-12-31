@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { ChangeEvent, FormEvent } from 'react'
+import type { ChangeEvent, DragEvent, FormEvent } from 'react'
 import * as XLSX from 'xlsx'
 import { DeleteObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { fromCognitoIdentityPool } from '@aws-sdk/credential-providers'
@@ -7,7 +7,6 @@ import {
   ArrowRight,
   BarChart3,
   Check,
-  CloudUpload,
   Download,
   Eye,
   FileSpreadsheet,
@@ -140,14 +139,6 @@ function createBrowserS3Client(idToken: string) {
   })
 }
 
-function folderForFile(fileName: string) {
-  const lowerName = fileName.toLowerCase()
-  if (lowerName.includes('customer')) return 'customer'
-  if (lowerName.includes('marketing') || lowerName.includes('campaign')) return 'marketing'
-  if (lowerName.includes('product') || lowerName.includes('banking')) return 'products'
-  return null
-}
-
 function App() {
   const initialSession = getValidSession()
   const [view, setView] = useState<View>(initialSession ? 'dashboard' : 'landing')
@@ -158,6 +149,7 @@ function App() {
   const [loginError, setLoginError] = useState('')
   const [workbook, setWorkbook] = useState<WorkbookData | null>(null)
   const [stagedFiles, setStagedFiles] = useState<StagedFile[]>([])
+  const [hasLoadedStagedFiles, setHasLoadedStagedFiles] = useState(false)
   const [stagingStatus, setStagingStatus] = useState('')
   const [isStaging, setIsStaging] = useState(false)
   const [s3Files, setS3Files] = useState<S3File[]>([])
@@ -169,10 +161,11 @@ function App() {
   const [activeSheet, setActiveSheet] = useState('')
   const [search, setSearch] = useState('')
   const [isDragActive, setIsDragActive] = useState(false)
+  const [s3DropTarget, setS3DropTarget] = useState<string | null>(null)
   const [isMenuOpen, setIsMenuOpen] = useState(false)
   const stageInputRef = useRef<HTMLInputElement>(null)
-  const uploadActionRef = useRef<() => Promise<void>>(async () => undefined)
-  const resumeS3UploadRef = useRef(false)
+  const resumeS3UploadRef = useRef<{ name: string; destination: string | null } | null>(null)
+  const uploadStagedFileRef = useRef<(file: StagedFile, destination: string | null) => Promise<void>>(async () => {})
 
   const logout = () => {
     localStorage.removeItem(SESSION_KEY)
@@ -237,7 +230,9 @@ function App() {
       const response = await fetch('/api/staged-files')
       if (!response.ok) throw new Error('Could not read the staged files directory.')
       setStagedFiles(await response.json() as StagedFile[])
+      setHasLoadedStagedFiles(true)
     } catch (error) {
+      setHasLoadedStagedFiles(true)
       setStagingStatus(error instanceof Error ? error.message : 'Could not load staged files.')
     }
   }
@@ -262,9 +257,10 @@ function App() {
         }))
         for (const object of result.Contents ?? []) {
           if (!object.Key || object.Key.endsWith('/')) continue
-          const [folder, ...nameParts] = object.Key.split('/')
+          const separator = object.Key.indexOf('/')
+          const folder = separator === -1 ? '' : object.Key.slice(0, separator)
           files.push({
-            name: nameParts.join('/') || folder,
+            name: separator === -1 ? object.Key : object.Key.slice(separator + 1),
             key: object.Key,
             folder,
             size: object.Size ?? 0,
@@ -291,7 +287,7 @@ function App() {
     }
   }, [isAuthenticated, cognitoToken])
 
-  const beginCognitoSignIn = async (pendingUpload: boolean) => {
+  const beginCognitoSignIn = async () => {
     const domain = import.meta.env.VITE_COGNITO_DOMAIN as string | undefined
     const clientId = import.meta.env.VITE_COGNITO_CLIENT_ID as string | undefined
     if (!domain || !clientId) {
@@ -306,7 +302,6 @@ function App() {
     const redirectUri = (import.meta.env.VITE_COGNITO_REDIRECT_URI as string | undefined)
       || `${window.location.origin}${window.location.pathname}`
     sessionStorage.setItem(COGNITO_PKCE_KEY, JSON.stringify({ verifier, state }))
-    if (pendingUpload) sessionStorage.setItem(COGNITO_PENDING_UPLOAD_KEY, 'true')
 
     const authorizeUrl = new URL('/oauth2/authorize', domain.startsWith('http') ? domain : `https://${domain}`)
     authorizeUrl.search = new URLSearchParams({
@@ -322,81 +317,94 @@ function App() {
     window.location.assign(authorizeUrl.toString())
   }
 
-  const uploadStagedFilesToS3 = async () => {
-    if (!stagedFiles.length || isUploadingToS3) return
+  const uploadStagedFileToS3 = async (stagedFile: StagedFile, destination: string | null) => {
+    if (isUploadingToS3) return
     const tokenSession = getCognitoTokenSession()
     if (!tokenSession?.idToken) {
-      await beginCognitoSignIn(true)
+      sessionStorage.setItem(COGNITO_PENDING_UPLOAD_KEY, JSON.stringify({ name: stagedFile.name, destination }))
+      await beginCognitoSignIn()
       return
     }
 
     setIsUploadingToS3(true)
     setS3Errors([])
-    setS3Status(`Uploading ${stagedFiles.length} staged file${stagedFiles.length === 1 ? '' : 's'} to S3…`)
+    setS3Status(`Uploading ${stagedFile.name} to ${destination ? `${destination}/` : 'bucket root'}…`)
 
     try {
       const bucket = import.meta.env.VITE_AWS_S3_BUCKET as string | undefined
       if (!bucket) throw new Error('Set VITE_AWS_S3_BUCKET in .env.')
       const client = createBrowserS3Client(tokenSession.idToken)
-      const results: S3UploadResult[] = []
+      const fileResponse = await fetch(`/api/staged-files/${encodeURIComponent(stagedFile.name)}`)
+      if (!fileResponse.ok) throw new Error('Could not read the local staged file.')
+      const blob = await fileResponse.blob()
+      const key = destination ? `${destination}/${stagedFile.name}` : stagedFile.name
 
-      for (const stagedFile of stagedFiles) {
-        const folder = folderForFile(stagedFile.name)
-        if (!folder) {
-          results.push({
-            name: stagedFile.name,
-            status: 'error',
-            message: 'Filename does not match a destination folder (customer, marketing, or products).',
-          })
-          continue
-        }
+      await client.send(new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: new Uint8Array(await blob.arrayBuffer()),
+        ContentType: stagedFile.name.toLowerCase().endsWith('.csv')
+          ? 'text/csv'
+          : stagedFile.name.toLowerCase().endsWith('.xls')
+            ? 'application/vnd.ms-excel'
+            : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }))
 
-        try {
-          const fileResponse = await fetch(`/api/staged-files/${encodeURIComponent(stagedFile.name)}`)
-          if (!fileResponse.ok) throw new Error('Could not read the local staged file.')
-          const blob = await fileResponse.blob()
-          const key = `${folder}/${stagedFile.name}`
-          await client.send(new PutObjectCommand({
-            Bucket: bucket,
-            Key: key,
-            Body: new Uint8Array(await blob.arrayBuffer()),
-            ContentType: stagedFile.name.toLowerCase().endsWith('.csv')
-              ? 'text/csv'
-              : stagedFile.name.toLowerCase().endsWith('.xls')
-                ? 'application/vnd.ms-excel'
-                : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          }))
+      const deleteResponse = await fetch(`/api/staged-files/${encodeURIComponent(stagedFile.name)}`, { method: 'DELETE' })
+      if (!deleteResponse.ok) throw new Error('Uploaded to S3, but the local staged copy could not be removed.')
 
-          const deleteResponse = await fetch(`/api/staged-files/${encodeURIComponent(stagedFile.name)}`, { method: 'DELETE' })
-          if (!deleteResponse.ok) throw new Error('Uploaded to S3, but the local staged copy could not be removed.')
-          results.push({ name: stagedFile.name, key, status: 'uploaded' })
-        } catch (error) {
-          results.push({
-            name: stagedFile.name,
-            status: 'error',
-            message: error instanceof Error ? error.message : 'S3 upload failed.',
-          })
-        }
-      }
-
-      const uploaded = results.filter((result) => result.status === 'uploaded')
-      const failed = results.filter((result) => result.status === 'error')
-      const statusMessage = failed.length
-        ? `${uploaded.length} uploaded to S3; ${failed.length} failed and remain staged.`
-        : `${uploaded.length} file${uploaded.length === 1 ? '' : 's'} uploaded to S3 and removed from local staging.`
-      setS3Errors(failed)
-      setS3Status(statusMessage)
       await refreshStagedFiles()
       await refreshS3Files()
-      if (workbook && uploaded.some((result) => result.name === workbook.name)) {
+      setS3Status(`${stagedFile.name} uploaded to ${destination ? `${destination}/` : 'bucket root'}.`)
+      if (workbook?.name === stagedFile.name) {
         setWorkbook(null)
         setActiveSheet('')
       }
     } catch (error) {
-      setS3Status(error instanceof Error ? error.message : 'S3 batch upload failed.')
+      setS3Errors([{ name: stagedFile.name, status: 'error', message: error instanceof Error ? error.message : 'S3 upload failed.' }])
+      setS3Status('The staged file was kept locally because the S3 upload failed.')
     } finally {
       setIsUploadingToS3(false)
+      setS3DropTarget(null)
     }
+  }
+
+  useEffect(() => {
+    uploadStagedFileRef.current = uploadStagedFileToS3
+  })
+
+  const handleStagedFileDragStart = (event: DragEvent<HTMLElement>, stagedFile: StagedFile) => {
+    event.dataTransfer.effectAllowed = 'copy'
+    event.dataTransfer.setData('application/x-dataflow-staged-file', stagedFile.name)
+    event.dataTransfer.setData('text/plain', stagedFile.name)
+  }
+
+  const handleS3DragOver = (event: DragEvent<HTMLElement>, target: string) => {
+    event.preventDefault()
+    if (!Array.from(event.dataTransfer.types).includes('application/x-dataflow-staged-file')) return
+    event.dataTransfer.dropEffect = 'copy'
+    setS3DropTarget(target)
+  }
+
+  const handleS3DragLeave = (event: DragEvent<HTMLElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setS3DropTarget(null)
+  }
+
+  const handleS3Drop = (event: DragEvent<HTMLElement>, destination: string | null) => {
+    event.preventDefault()
+    setS3DropTarget(null)
+    const name = event.dataTransfer.getData('application/x-dataflow-staged-file')
+    if (!name) return
+    const stagedFile = stagedFiles.find((file) => file.name === name)
+    if (!stagedFile) {
+      setS3Status('That file is no longer in the local staging area.')
+      return
+    }
+    if (isUploadingToS3) {
+      setS3Status('Wait for the current S3 upload to finish before dropping another file.')
+      return
+    }
+    void uploadStagedFileToS3(stagedFile, destination)
   }
 
   const deleteS3File = async (file: S3File) => {
@@ -404,7 +412,7 @@ function App() {
 
     const tokenSession = getCognitoTokenSession()
     if (!tokenSession?.idToken) {
-      await beginCognitoSignIn(false)
+      await beginCognitoSignIn()
       return
     }
 
@@ -427,14 +435,13 @@ function App() {
   }
 
   useEffect(() => {
-    uploadActionRef.current = uploadStagedFilesToS3
-  })
-
-  useEffect(() => {
-    if (!resumeS3UploadRef.current || !cognitoToken || !stagedFiles.length) return
-    resumeS3UploadRef.current = false
-    void uploadActionRef.current()
-  }, [cognitoToken, stagedFiles.length])
+    const pending = resumeS3UploadRef.current
+    if (!pending || !cognitoToken || !hasLoadedStagedFiles) return
+    const stagedFile = stagedFiles.find((file) => file.name === pending.name)
+    resumeS3UploadRef.current = null
+    if (stagedFile) void uploadStagedFileRef.current(stagedFile, pending.destination)
+    else setS3Status(`Could not resume the upload: ${pending.name} is no longer staged.`)
+  }, [cognitoToken, stagedFiles, hasLoadedStagedFiles])
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search)
@@ -459,7 +466,7 @@ function App() {
         return
       }
       if (!expected || !returnedState || returnedState !== expected.state || !domain || !clientId) {
-        setS3Status('Could not verify the AWS sign-in response. Please try Upload again.')
+        setS3Status('Could not verify the AWS sign-in response. Please try the file drop again.')
         sessionStorage.removeItem(COGNITO_PENDING_UPLOAD_KEY)
         sessionStorage.removeItem(COGNITO_PKCE_KEY)
         return
@@ -497,7 +504,10 @@ function App() {
         sessionStorage.removeItem(COGNITO_PKCE_KEY)
         setCognitoToken(tokenSession)
 
-        const pendingUpload = sessionStorage.getItem(COGNITO_PENDING_UPLOAD_KEY) === 'true'
+        const pendingUploadText = sessionStorage.getItem(COGNITO_PENDING_UPLOAD_KEY)
+        const pendingUpload = pendingUploadText
+          ? JSON.parse(pendingUploadText) as { name: string; destination: string | null }
+          : null
         sessionStorage.removeItem(COGNITO_PENDING_UPLOAD_KEY)
         resumeS3UploadRef.current = pendingUpload
         await refreshS3Files()
@@ -631,6 +641,33 @@ function App() {
     return result
   }, [rows])
 
+  const s3FolderNames = useMemo(
+    () => Array.from(new Set([
+      'customer',
+      'marketing',
+      'products',
+      ...s3Files.map((file) => file.folder).filter(Boolean),
+    ])),
+    [s3Files],
+  )
+
+  const renderS3File = (file: S3File) => (
+    <div className="s3-file-row" key={file.key}>
+      <FileSpreadsheet size={16} />
+      <span title={file.key}>{file.name}</span>
+      <small>{formatFileSize(file.size)}</small>
+      <button
+        className="s3-delete-button"
+        onClick={() => void deleteS3File(file)}
+        disabled={deletingS3Key !== null}
+        title={`Delete ${file.key}`}
+        aria-label={`Delete ${file.key} from S3`}
+      >
+        {deletingS3Key === file.key ? <LoaderCircle className="spinner" size={14} /> : <Trash2 size={14} />}
+      </button>
+    </div>
+  )
+
   const exportToCsv = () => {
     if (!filteredRows.length) return
     const worksheet = XLSX.utils.json_to_sheet(filteredRows)
@@ -743,14 +780,6 @@ function App() {
               <button className="primary-button" onClick={() => stageInputRef.current?.click()}>
                 <FolderInput size={18} /> Stage files
               </button>
-              <button
-                className="s3-upload-button"
-                onClick={() => void uploadStagedFilesToS3()}
-                disabled={!stagedFiles.length || isUploadingToS3 || isStaging}
-              >
-                {isUploadingToS3 ? <LoaderCircle className="spinner" size={18} /> : <CloudUpload size={18} />}
-                {isUploadingToS3 ? 'Uploading…' : 'Upload'}
-              </button>
             </div>
             <input
               ref={stageInputRef}
@@ -790,7 +819,13 @@ function App() {
 
               <div className="staged-list">
                 {stagedFiles.length ? stagedFiles.map((stagedFile) => (
-                  <article className={`staged-file ${workbook?.name === stagedFile.name ? 'selected' : ''}`} key={stagedFile.name}>
+                  <article
+                    className={`staged-file ${workbook?.name === stagedFile.name ? 'selected' : ''} ${isUploadingToS3 ? 'upload-disabled' : ''}`}
+                    key={stagedFile.name}
+                    draggable={!isUploadingToS3}
+                    onDragStart={(event) => handleStagedFileDragStart(event, stagedFile)}
+                    title="Drag this file to an S3 bucket destination"
+                  >
                     <span className="staged-file-icon"><FileSpreadsheet size={19} /></span>
                     <button className="staged-file-main" onClick={() => void openStagedFile(stagedFile)} title={`Preview ${stagedFile.name}`}>
                       <strong>{stagedFile.name}</strong>
@@ -894,50 +929,36 @@ function App() {
                 {s3Errors.map((result) => <li key={result.name}><strong>{result.name}</strong>: {result.message}</li>)}
               </ul>
             )}
+            <p className="s3-drop-hint">Drag one staged file onto the bucket root or a folder to upload it there.</p>
             <div className="s3-folder-grid">
-              {['customer', 'marketing', 'products'].map((folder) => {
+              <section
+                className={`s3-folder s3-drop-target ${s3DropTarget === 'root' ? 'drop-active' : ''}`}
+                onDragOver={(event) => handleS3DragOver(event, 'root')}
+                onDragLeave={handleS3DragLeave}
+                onDrop={(event) => handleS3Drop(event, null)}
+              >
+                <h3><FolderInput size={16} /> Bucket root <span>{s3Files.filter((file) => !file.folder).length}</span></h3>
+                {s3Files.filter((file) => !file.folder).length
+                  ? s3Files.filter((file) => !file.folder).map(renderS3File)
+                  : <p className="s3-empty-folder">Drop a staged file here to save it at the bucket root</p>}
+              </section>
+              {s3FolderNames.map((folder) => {
                 const folderFiles = s3Files.filter((file) => file.folder === folder)
                 return (
-                  <section className="s3-folder" key={folder}>
+                  <section
+                    className={`s3-folder s3-drop-target ${s3DropTarget === folder ? 'drop-active' : ''}`}
+                    key={folder}
+                    onDragOver={(event) => handleS3DragOver(event, folder)}
+                    onDragLeave={handleS3DragLeave}
+                    onDrop={(event) => handleS3Drop(event, folder)}
+                  >
                     <h3><FolderInput size={16} /> {folder}/ <span>{folderFiles.length}</span></h3>
-                    {folderFiles.length ? folderFiles.map((file) => (
-                      <div className="s3-file-row" key={file.key}>
-                        <FileSpreadsheet size={16} />
-                        <span title={file.key}>{file.name}</span>
-                        <small>{formatFileSize(file.size)}</small>
-                        <button
-                          className="s3-delete-button"
-                          onClick={() => void deleteS3File(file)}
-                          disabled={deletingS3Key !== null}
-                          title={`Delete ${file.key}`}
-                          aria-label={`Delete ${file.key} from S3`}
-                        >
-                          {deletingS3Key === file.key ? <LoaderCircle className="spinner" size={14} /> : <Trash2 size={14} />}
-                        </button>
-                      </div>
-                    )) : <p className="s3-empty-folder">No files in this folder</p>}
+                    {folderFiles.length
+                      ? folderFiles.map(renderS3File)
+                      : <p className="s3-empty-folder">Drop a staged file here to upload into {folder}/</p>}
                   </section>
                 )
               })}
-              {s3Files.some((file) => !['customer', 'marketing', 'products'].includes(file.folder)) && (
-                <section className="s3-folder">
-                  <h3><FolderInput size={16} /> Other folders</h3>
-                  {s3Files.filter((file) => !['customer', 'marketing', 'products'].includes(file.folder)).map((file) => (
-                    <div className="s3-file-row" key={file.key}>
-                      <FileSpreadsheet size={16} /><span title={file.key}>{file.key}</span><small>{formatFileSize(file.size)}</small>
-                      <button
-                        className="s3-delete-button"
-                        onClick={() => void deleteS3File(file)}
-                        disabled={deletingS3Key !== null}
-                        title={`Delete ${file.key}`}
-                        aria-label={`Delete ${file.key} from S3`}
-                      >
-                        {deletingS3Key === file.key ? <LoaderCircle className="spinner" size={14} /> : <Trash2 size={14} />}
-                      </button>
-                    </div>
-                  ))}
-                </section>
-              )}
             </div>
           </section>
         </section>
